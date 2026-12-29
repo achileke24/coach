@@ -1,0 +1,67 @@
+name: Garmin synchroniseren
+on:
+  schedule:
+    - cron: '17 4-21/2 * * *'
+  workflow_dispatch:
+    inputs:
+      mfa_code:
+        description: Code van Garmin (alleen als de app erom vraagt)
+        required: false
+      force:
+        description: Meteen opnieuw inloggen met je wachtwoord
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: garmin
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: Europe/Brussels
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Is de koppeling ingesteld?
+        id: cfg
+        env:
+          COACH_KEY: ${{ secrets.COACH_KEY }}
+        run: |
+          if [ -n "$COACH_KEY" ]; then echo "ready=true" >> "$GITHUB_OUTPUT"; else echo "Nog niet ingesteld: COACH_KEY ontbreekt."; fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.ready == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.cfg.outputs.ready == 'true'
+        with: { python-version: '3.13' }
+      - name: Bibliotheken installeren
+        if: steps.cfg.outputs.ready == 'true'
+        run: pip install -q -r sync/requirements.txt
+      - name: Vorige versleutelde gegevens ophalen
+        if: steps.cfg.outputs.ready == 'true'
+        run: |
+          mkdir -p out
+          if git ls-remote --exit-code origin refs/heads/data >/dev/null; then
+            git fetch -q --depth 1 origin data
+            for f in garmin.enc state.enc; do git show "FETCH_HEAD:$f" > "out/$f" || rm -f "out/$f"; done
+          fi
+      - name: Garmin ophalen
+        if: steps.cfg.outputs.ready == 'true'
+        env:
+          COACH_KEY: ${{ secrets.COACH_KEY }}
+          GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}
+          GARMIN_PASSWORD: ${{ secrets.GARMIN_PASSWORD }}
+          MFA_CODE: ${{ inputs.mfa_code }}
+          FORCE: ${{ inputs.force }}
+        run: python sync/sync.py
+      - name: Versleuteld bewaren (één commit, zonder geschiedenis)
+        if: ${{ !cancelled() && steps.cfg.outputs.ready == 'true' && hashFiles('out/garmin.enc') != '' }}
+        run: |
+          cd out && git init -q -b data
+          git add garmin.enc state.enc
+          git -c user.name=coach-bot -c user.email=coach-bot@users.noreply.github.com commit -qm "Synchronisatie"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push -qf "https://github.com/${{ github.repository }}.git" data
+      - name: Voorkom dat GitHub het schema na 60 dagen stilte pauzeert
+        if: ${{ !cancelled() }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/garmin.yml/enable" || true
